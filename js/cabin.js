@@ -32,6 +32,23 @@ const Cabin = (function () {
   const SLOTNAME = { badge: '徽章', head: '頭上', hand: '手上', lifebuoy: '救生圈', flag: '船旗', figurehead: '船首像', ship: '船身' };
   const SLOTLABEL = { badge1: '徽章 1', badge2: '徽章 2', head: '頭上', hand: '手上', lifebuoy: '救生圈', flag: '船旗', figurehead: '船首像', ship: '船身' };
   const GROUPS = { A: '裝備與髮色', B: '制服色' };
+  /* 階段 10 修正版：收藏分類（全部／徽章／帽子／道具／船隻外觀）。分類只決定「怎麼篩選顯示」，不改物品代碼、收藏與裝備紀錄。
+     物品本身沒有分類值時（或不是已知分類）一律歸入「道具」。 */
+  const CATEGORIES = [['all', '全部'], ['badge', '徽章'], ['hat', '帽子'], ['prop', '道具'], ['ship', '船隻外觀']];
+  const CAT_OF_SLOT = { badge: 'badge', head: 'hat', hand: 'prop', ship: 'ship', lifebuoy: 'ship', flag: 'ship', figurehead: 'ship' };
+  const CAT_KEYS = CATEGORIES.map(function (c) { return c[0]; });
+  function catOf(it) {
+    const own = it && it.category;
+    if (own && own !== 'all' && CAT_KEYS.indexOf(own) >= 0) return own;
+    return (it && CAT_OF_SLOT[it.slot]) || 'prop';
+  }
+  function itemsOfCat(cat) { return C.ITEMS.filter(function (it) { return cat === 'all' || catOf(it) === cat; }); }
+  const TAB_MATCH = {
+    all: function () { return true; },
+    owned: function (k) { return k === 'equipped' || k === 'owned'; },
+    claimable: function (k) { return k === 'claimable' || k === 'pool'; },
+    locked: function (k) { return k === 'locked'; }
+  };
 
   function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
   function clone(o) { return JSON.parse(JSON.stringify(o)); }
@@ -76,7 +93,7 @@ const Cabin = (function () {
   }
   function makeState(owner, inv) {
     const s = { owner: owner, avatar: String(currentUser.progress.avatar || ''), uniform: null, saved: { uniform: null },
-      tab: 'all', slotFilter: null, view: 'items', panel: null, tryOn: null, dialog: null, toast: null, vpick: null, hatOff: null,
+      tab: 'all', cat: 'all', slotFilter: null, view: 'items', panel: null, tryOn: null, dialog: null, toast: null, vpick: null, hatOff: null,
       save: { A: 'clean', B: 'clean' }, note: { A: null, B: null } };
     applyInv(s, inv, false);
     return s;
@@ -85,6 +102,14 @@ const Cabin = (function () {
   function owned(s, id) { return !!s.owned[id]; }
   function pool(s) { return s.poolIds.filter(function (id) { return !s.owned[id]; }); }
   function vAvail(s) { return C.ISLANDS.filter(function (i) { return s.vouchers[i.k] === 'available'; }); }
+  /* 階段 10 修正版：補選券選取。S.vpick 只在「這座島的券現在還可用」時才算數；只有一張可用就自動選好，
+     有多張而還沒選就是 null（確認鍵停用）。每次開啟補選流程、領取結束後都重新整理，不再沿用上一次留下的舊值。 */
+  function vNormalize(s) {
+    const av = vAvail(s);
+    if (av.length === 1) s.vpick = av[0].k;
+    else if (!av.some(function (i) { return i.k === s.vpick; })) s.vpick = null;
+    return s.vpick;
+  }
   function status(s, id) {
     const it = C.BY_ID[id];
     if (it.starter) return { k: s.equip[it.slot] === id ? 'equipped' : 'owned', starter: true };
@@ -255,8 +280,19 @@ const Cabin = (function () {
     C.TIERS.forEach(function (t) { if (st.stars < t.stars) cnt.locked++; else if (!st.claims[t.id]) cnt.claimable++; });
     const tabs = [['all', '全部'], ['owned', '已擁有', cnt.owned], ['claimable', '可領取', cnt.claimable + (vAvail(st).length && pool(st).length ? pool(st).length : 0)], ['locked', '未解鎖', cnt.locked]]
       .map(function (t) { return '<button type="button" role="tab" class="cb-tab" data-act="tab" data-tab="' + t[0] + '" aria-selected="' + (st.tab === t[0] && !st.slotFilter ? 'true' : 'false') + '">' + t[1] + (t[2] != null ? '<span class="cnt">' + t[2] + '</span>' : '') + '</button>'; }).join('');
+    const catBar = '<div class="cb-cats" role="group" aria-label="收藏分類">' + CATEGORIES.map(function (c) {
+      const n = itemsOfCat(c[0]).length, on = (st.cat || 'all') === c[0];
+      return '<button type="button" class="cb-cat" data-act="cat" data-cat="' + c[0] + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + c[1] + '<span class="cnt">' + n + '</span></button>';
+    }).join('') + '</div>';
     let body = '';
-    if (st.slotFilter) {
+    if (st.cat && st.cat !== 'all' && !st.slotFilter) {
+      const match = TAB_MATCH[st.tab] || TAB_MATCH.all;
+      const list = itemsOfCat(st.cat).filter(function (it) { return match(status(st, it.id).k); });
+      const nm = (CATEGORIES.filter(function (c) { return c[0] === st.cat; })[0] || [])[1] || '';
+      body = list.length
+        ? '<p class="cb-cat__sum" role="status">「' + nm + '」共 ' + list.length + ' 件。上面的標籤可以再依「已擁有、可領取、未解鎖」篩選；切換分類只是換看的內容，不會改變你正在裝備的東西。</p><div class="cb-grid">' + list.map(function (it) { return itemCard(st, it.id); }).join('') + '</div>'
+        : '<div class="cb-note cb-note--empty" role="status">' + I('info') + '<span>「' + nm + '」這個分類目前沒有符合的物品。可以改看其他分類或標籤。</span></div>';
+    } else if (st.slotFilter) {
       const list = C.ITEMS.filter(function (it) { return it.slot === st.slotFilter; });
       body = '<div class="cb-note">' + I('info') + '<span>只看「' + SLOTNAME[st.slotFilter] + '」這一欄的物品。<button type="button" class="cb-btn cb-btn--ghost" style="min-height:48px;margin-left:8px" data-act="slot-clear">看全部</button></span></div><div class="cb-grid">' + list.map(function (it) { return itemCard(st, it.id); }).join('') + '</div>';
     } else if (st.tab === 'all') {
@@ -271,7 +307,7 @@ const Cabin = (function () {
     } else {
       body = C.TIERS.filter(function (t) { return st.stars < t.stars; }).map(function (t) { return tierBlock(st, t); }).join('') || '<div class="cb-note cb-note--ok">' + I('check') + '<span>所有寶箱都解鎖了！</span></div>';
     }
-    return '<div class="cb-tabs" role="tablist" aria-label="物品分類">' + tabs + '</div>' + body;
+    return catBar + '<div class="cb-tabs" role="tablist" aria-label="物品狀態">' + tabs + '</div>' + body;
   }
 
   /* ---------- 外觀分頁 ---------- */
@@ -332,7 +368,7 @@ const Cabin = (function () {
     if (d.t === 'error') {
       return wrap('alertdialog', esc(d.title || '這次沒有成功'), '<p>' + esc(d.msg || '') + '</p><div class="cb-dialog__acts"><button type="button" class="cb-btn cb-btn--sea" data-act="dlg-later">知道了</button></div>');
     }
-    const it = C.BY_ID[d.id], vname = d.via === 'voucher' ? islandName(s.vpick || d.island) : null, av = vAvail(s);
+    const it = C.BY_ID[d.id], av = vAvail(s), pickK = d.via === 'voucher' ? vNormalize(s) : null, vname = pickK ? islandName(pickK) : null;
     if (d.t === 'confirm') {
       const other = it.pair ? C.BY_ID[it.pair].name : '';
       let body;
@@ -340,11 +376,15 @@ const Cabin = (function () {
         body = '<p>這一組（' + it.stars + '★ 寶箱）只能選一件。沒選的<b>「' + other + '」</b>不能直接領了，之後要用「島嶼大師補選券」才能補選。星星<b>不會被扣掉</b>。</p>' +
           '<p class="cb-final">你選的是：<span class="cb-nw">「' + it.name + '」</span></p>';
       } else {
-        const pick = '<div class="cb-vpick"><b>要用哪一座島的券？</b>' + (av.length > 1 ? '<div class="cb-radio" role="radiogroup" aria-label="選擇要用的補選券">' + av.map(function (i) { return '<button type="button" role="radio" data-act="vsel" data-k="' + i.k + '" aria-checked="' + ((s.vpick || d.island) === i.k ? 'true' : 'false') + '">' + i.name + '補選券</button>'; }).join('') + '</div>' : '<span class="cb-vone">' + vname + '補選券（只有這一張可用）</span>') + '</div>';
-        body = '<p>用掉後這張券就<b>沒有了</b>，也不能退回；星星<b>不會被扣掉</b>。</p>' + pick + '<p class="cb-final">用掉<span class="cb-nw">「' + vname + '」補選券</span>，領取<span class="cb-nw">「' + it.name + '」</span></p>';
+        const pick = '<div class="cb-vpick"><b>要用哪一座島的券？</b>' + (av.length > 1
+          ? '<div class="cb-vcards" role="radiogroup" aria-label="選擇要用的補選券">' + av.map(function (i) { const on = pickK === i.k;
+              return '<button type="button" role="radio" class="cb-vcard' + (on ? ' is-on' : '') + '" data-act="vsel" data-k="' + i.k + '" aria-checked="' + (on ? 'true' : 'false') + '"><span class="cb-vcard__mark" aria-hidden="true">' + (on ? I('check', { size: 26 }) : '') + '</span><span class="cb-vcard__name">' + i.name + '補選券</span><span class="cb-vcard__hint">' + (on ? '已選擇這張' : '點一下選這張') + '</span></button>'; }).join('') + '</div>'
+              + (pickK ? '' : '<p class="cb-vpick__need" role="status">請先選擇要使用的補選券</p>')
+          : '<span class="cb-vone">' + (vname ? vname + '補選券（只有這一張可用，已自動選好）' : '現在沒有可用的補選券') + '</span>') + '</div>';
+        body = '<p>用掉後這張券就<b>沒有了</b>，也不能退回；星星<b>不會被扣掉</b>。</p>' + pick + (vname ? '<p class="cb-final">用掉<span class="cb-nw">「' + vname + '」補選券</span>，領取<span class="cb-nw">「' + it.name + '」</span></p>' : '<p class="cb-final">領取<span class="cb-nw">「' + it.name + '」</span>（選好補選券才能確定）</p>');
       }
       return wrap('dialog', '確定' + (d.via === 'tier' ? '選' : '補選') + '「' + it.name + '」嗎？', who(it) + body +
-        '<div class="cb-dialog__acts"><button type="button" class="cb-btn cb-btn--ghost" data-act="dlg-cancel">再想想</button><button type="button" class="cb-btn cb-btn--go" data-act="dlg-ok">確定，' + (d.via === 'tier' ? '領取' : '用券領取') + '</button></div>');
+        '<div class="cb-dialog__acts"><button type="button" class="cb-btn cb-btn--ghost" data-act="dlg-cancel">再想想</button><button type="button" class="cb-btn cb-btn--go" data-act="dlg-ok"' + (d.via === 'voucher' && !pickK ? ' disabled aria-disabled="true"' : '') + '>確定，' + (d.via === 'tier' ? '領取' : '用券領取') + '</button></div>');
     }
     if (d.t === 'working') return wrap('alertdialog', spinner() + ' 領取中…', who(it, 72) + '<p>請稍等，先不要關掉畫面。</p>');
     if (d.t === 'unsure') return wrap('alertdialog', spinner() + ' 還不確定有沒有領到', who(it, 72) + '<p>連線中斷了，所以<b>還不確定</b>有沒有領成功。我們正在重新查詢結果，<b>不會重複領取</b>。</p>');
@@ -452,12 +492,12 @@ const Cabin = (function () {
   let lastDlg = '', returnKey = null;
   function keyOf(el) {
     if (!el || !el.getAttribute || !el.getAttribute('data-act')) return null;
-    return { act: el.getAttribute('data-act'), id: el.getAttribute('data-id'), slot: el.getAttribute('data-slot'), k: el.getAttribute('data-k'), i: el.getAttribute('data-i'), tab: el.getAttribute('data-tab'), view: el.getAttribute('data-view') };
+    return { act: el.getAttribute('data-act'), id: el.getAttribute('data-id'), slot: el.getAttribute('data-slot'), k: el.getAttribute('data-k'), i: el.getAttribute('data-i'), tab: el.getAttribute('data-tab'), cat: el.getAttribute('data-cat'), view: el.getAttribute('data-view') };
   }
   function findKey(k) {
     if (!k || !root) return null;
     const list = root.querySelectorAll('[data-act="' + k.act + '"]');
-    for (let n = 0; n < list.length; n++) { const e = list[n], m = keyOf(e); if (m.id === k.id && m.slot === k.slot && m.k === k.k && m.i === k.i && m.tab === k.tab && m.view === k.view) return e; }
+    for (let n = 0; n < list.length; n++) { const e = list[n], m = keyOf(e); if (m.id === k.id && m.slot === k.slot && m.k === k.k && m.i === k.i && m.tab === k.tab && m.cat === k.cat && m.view === k.view) return e; }
     return null;
   }
   function draw() {
@@ -514,7 +554,7 @@ const Cabin = (function () {
     C.TIERS.forEach(function (t) { if (S.stars >= t.stars && S.claims[t.id]) t.items.forEach(function (x) { if (!S.owned[x] && S.poolIds.indexOf(x) < 0) S.poolIds.push(x); }); });
   }
   async function claimDone(S, d, recovered) {
-    S.panel = null; S.tryOn = null;
+    S.panel = null; S.tryOn = null; S.vpick = null;
     const q = await CabinNet.inventory();
     if (!alive(S)) return;
     let stale = false;
@@ -645,6 +685,7 @@ const Cabin = (function () {
     else if (act === 'leave-drop') { S.dialog = null; return leave(); }
     else if (act === 'view') { S.view = el.getAttribute('data-view'); S.slotFilter = null; }
     else if (act === 'tab') { S.tab = el.getAttribute('data-tab'); S.slotFilter = null; }
+    else if (act === 'cat') { const c = el.getAttribute('data-cat'); S.cat = CAT_KEYS.indexOf(c) >= 0 ? c : 'all'; S.slotFilter = null; }   /* 只換篩選，不碰 equip／owned／claims */
     else if (act === 'slot') { const k = el.getAttribute('data-slot'); S.slotFilter = S.slotFilter === k ? null : k; S.view = 'items'; }
     else if (act === 'slot-clear') S.slotFilter = null;
     else if (act === 'uni') { const a = AvatarKit.parse(S.avatar); if (a.legacy) return; touch(S, 'B'); const i = +el.getAttribute('data-i'); S.uniform = (i === a.col) ? null : i; }
@@ -654,16 +695,16 @@ const Cabin = (function () {
       const s = status(S, id), it = C.BY_ID[id];
       if (s.k === 'equipped' || s.k === 'owned') { equipItem(S, id); S.tryOn = null; }
       else if (s.k === 'claimable') { S.panel = { t: 'pair', tier: it.tier }; S.tryOn = null; }
-      else if (s.k === 'pool') { S.panel = { t: 'voucher' }; S.tryOn = id; S.vpick = S.vpick || (vAvail(S)[0] && vAvail(S)[0].k); }
+      else if (s.k === 'pool') { S.panel = { t: 'voucher' }; S.tryOn = id; vNormalize(S); }
       else { S.tryOn = S.tryOn === id ? null : id; }
     }
     else if (act === 'try') S.tryOn = S.tryOn === id ? null : id;
-    else if (act === 'choose') { const via = el.getAttribute('data-via'); if (via === 'voucher') S.vpick = S.vpick || (vAvail(S)[0] && vAvail(S)[0].k); S.dialog = { t: 'confirm', id: id, via: via, island: S.vpick }; }
+    else if (act === 'choose') { const via = el.getAttribute('data-via'); if (via === 'voucher') { if (!vAvail(S).length) { toast(S, '現在沒有可用的補選券。'); draw(); return; } vNormalize(S); } S.dialog = { t: 'confirm', id: id, via: via, island: via === 'voucher' ? S.vpick : null }; }
     else if (act === 'close-panel') { S.panel = null; S.tryOn = null; }
-    else if (act === 'open-voucher') { S.panel = { t: 'voucher' }; S.vpick = vAvail(S)[0] && vAvail(S)[0].k; }
-    else if (act === 'vsel') { S.vpick = el.getAttribute('data-k'); S.dialog.island = S.vpick; }
+    else if (act === 'open-voucher') { S.panel = { t: 'voucher' }; S.vpick = null; vNormalize(S); }
+    else if (act === 'vsel') { const k = el.getAttribute('data-k'); if (S.vouchers[k] !== 'available' || !S.dialog) return; S.vpick = k; S.dialog.island = k; }
     else if (act === 'dlg-cancel') S.dialog = null;
-    else if (act === 'dlg-ok') { const d = S.dialog; runClaim(S, { id: d.id, via: d.via, island: d.via === 'voucher' ? (S.vpick || d.island) : null }); return; }
+    else if (act === 'dlg-ok') { const d = S.dialog; if (!d || d.t !== 'confirm') return; const isl = d.via === 'voucher' ? vNormalize(S) : null; if (d.via === 'voucher' && !isl) { draw(); return; } runClaim(S, { id: d.id, via: d.via, island: isl }); return; }
     else if (act === 'dlg-retry') { const d = S.dialog; runClaim(S, { id: d.id, via: d.via, island: d.island, rid: d.rid }); return; }
     else if (act === 'dlg-recheck') { const d = S.dialog; recheck(S, d); return; }
     else if (act === 'dlg-later') S.dialog = null;
@@ -720,5 +761,5 @@ const Cabin = (function () {
     return { net: { owner: net.owner, status: net.status, busy: net.busy }, open: !!st, save: st ? Object.assign({}, st.save) : null, dialog: st && st.dialog ? st.dialog.t : null,
       draft: st ? { equip: clone(st.equip), hair: st.hair, uniform: st.uniform } : null, cloud: st ? clone(st.cloud) : null };
   }
-  return { open: open, onMapShown: onMapShown, ensure: ensure, syncEntry: syncEntry, debug: debug };
+  return { open: open, onMapShown: onMapShown, ensure: ensure, syncEntry: syncEntry, debug: debug, catOf: catOf, CATEGORIES: CATEGORIES };
 })();

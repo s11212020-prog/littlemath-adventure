@@ -15,7 +15,7 @@
                 if (!this.alive(rid)) return false;
                 const sub = document.getElementById('theater-sub'); sub.innerText = text; sub.style.visibility = this.captionsOn ? 'visible' : 'hidden';
                 const speech = Narrator.say(text);                  // 字幕與語音同時開始
-                if (act) { try { await act(); } catch (e) { console.error('[animation act]', e); } }
+                if (act) { try { await act(); } catch (e) { if (this.alive(rid)) console.error('[animation act]', e); /* 這一輪已被取消（離開、換島）：舞台已清空，動作找不到元素是正常的，不當成錯誤 */ } }
                 const ok = await speech;                            // 一定等到 ended + 自然停頓
                 return ok && this.alive(rid);
             },
@@ -24,7 +24,7 @@
                 const b = document.getElementById('btn-anim-caption'); if (b) { try { b.setAttribute('aria-pressed', this.captionsOn ? 'true' : 'false'); } catch (e) { /* 測試環境 */ } }
                 const l = document.getElementById('anim-caption-label'); if (l) l.innerText = this.captionsOn ? '字幕：開' : '字幕：關';
             },
-            replay: function () { if (this.island) this.play(this.island); },
+            replay: function () { if (this.island) this.play(this.island, { force: true }); },
 
             /* ---------- 小工具：道具、圖示（任何一個失敗都不影響旁白與流程） ---------- */
             prop: function (name, arg) { try { return Props.html(name, arg); } catch (e) { return ''; } },
@@ -32,11 +32,82 @@
             actor: function (id, art, left, top, extra) { return `<div id="${id}" class="th-actor ${extra || ''}" style="left:${left}%;top:${top}%;">${art}</div>`; },
             eq: function (text) { const e = document.getElementById('th-eq'); if (e) { e.innerText = text; e.classList.add('is-on'); } },
 
-            play: async function(island) {
-                this.stopAll(); this.isPlaying = true; this.island = island; const rid = this.runId; QF.state = 'ANIMATION';
+            /* ---------- 階段 10 修正版：載入、失敗、清理 ---------- */
+            // 每座島的動畫會用到的道具名稱（Props.html 必須都能產生內容才開始播）
+            ASSETS: { "加法島": ["pond", "frog"], "減法島": ["crate", "toyBlock", "toyCar", "toyBall"], "乘法島": ["seeds", "pot"], "除法島": ["candy", "plate"], "四則運算島": ["column"], "應用題島": [] },
+            LOAD_MAX_MS: 9000, _startedAt: 0, _starting: false,
+            loadingHtml: function () {
+                const src = document.querySelector('#loading .lf'); const lf = (src && typeof src.outerHTML === 'string') ? src.outerHTML.replace('class="lf"', 'class="lf th-lf"') : '';
+                return '<div class="th-loading" id="th-loading" role="status">' + lf + '<p class="th-loading__t">教學內容載入中…</p></div>';
+            },
+            showLoading: function (stage) {
+                stage.classList.remove('is-wp'); stage.innerHTML = this.loadingHtml();      // 載入提示畫在舞台上；字幕列保持原狀（不當成一句旁白）
+            },
+            showFailure: function (stage, reason) {
+                if (!stage) return; this.isPlaying = false;
+                stage.innerHTML = '<div class="th-loading th-loading--fail" id="th-fail" role="alert"><p class="th-loading__t">教學內容暫時沒有載入成功。</p>' +
+                    '<button type="button" class="ds-btn ds-btn--gold" id="btn-anim-reload" onclick="AnimationEngine.reload()">重新載入</button></div>';
+                const sub = document.getElementById('theater-sub'); if (sub) { sub.innerText = '可以按「重新載入」再試一次，或按「跳過動畫」直接練習。'; sub.style.visibility = 'visible'; }
+                this.lastFailure = String(reason || '');
+                try { console.warn('[animation] 載入失敗：', reason); } catch (e) { /* 測試環境 */ }
+            },
+            reload: function () { if (this.island) return this.play(this.island, { force: true }); },
+            // 預載：道具美術能不能產生、外部圖檔載入、字型、語音清單、舞台有沒有尺寸。回傳 { ok, reason }
+            preload: async function (island, rid) {
+                const need = this.ASSETS[island] || [];
+                const imgs = [];
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    const bad = []; imgs.length = 0;
+                    need.forEach(function (n) {
+                        let h = ''; try { h = Props.html(n, '#FF7AA2'); } catch (e) { h = ''; }
+                        if (!h) { bad.push(n); return; }
+                        const m = /<img[^>]+src="([^"]+)"/.exec(h); if (m) imgs.push(m[1]); else if (h.indexOf('<svg') < 0) bad.push(n);
+                    });
+                    if (!bad.length) break;
+                    if (attempt === 1) return { ok: false, reason: 'props:' + bad.join(',') };
+                    await delay(150);
+                }
+                if (!this.alive(rid)) return { ok: false, cancelled: true };
+                for (let i = 0; i < imgs.length; i++) {                      // 若道路上改用外部圖檔：每張最多等 4 秒，失敗就重試一次
+                    let okImg = false;
+                    for (let t = 0; t < 2 && !okImg; t++) okImg = await new Promise(function (res) { const im = new Image(); const to = setTimeout(function () { res(false); }, 4000); im.onload = function () { clearTimeout(to); res(true); }; im.onerror = function () { clearTimeout(to); res(false); }; im.src = imgs[i]; });
+                    if (!okImg) return { ok: false, reason: 'image:' + imgs[i] };
+                }
+                try { if (document.fonts && document.fonts.ready) await Promise.race([document.fonts.ready, delay(2500)]); } catch (e) { /* 不支援就略過 */ }
+                if (!this.alive(rid)) return { ok: false, cancelled: true };
+                try { if (Narrator.supported() && !Narrator._voiceTried) { await Promise.race([Narrator.getVoice(), delay(NARRATION_CONFIG.voiceWaitMs + 300)]); Narrator._voiceTried = true; } } catch (e) { /* 沒有語音也要能播（字幕） */ }   // 只在第一次等語音清單；之後進入不再多等
+                if (!this.alive(rid)) return { ok: false, cancelled: true };
+                const st = document.getElementById('theater-stage');
+                for (let i = 0; i < 30 && st && (st.clientWidth === 0 || st.clientHeight === 0); i++) await delay(50);   // 第一次顯示時版面可能還沒算好
+                if (!this.alive(rid)) return { ok: false, cancelled: true };
+                return { ok: true };
+            },
+            // 離開動畫（結束、跳過、回地圖、換島、登出）：停止旁白與計時、清空舞台與載入／失敗畫面，不留下任何舊動畫
+            cleanup: function () {
+                this.stopAll(); this._startedAt = 0; this._starting = false;
+                const st = document.getElementById('theater-stage'); if (st) { st.innerHTML = ''; st.classList.remove('is-wp'); }
+                const sub = document.getElementById('theater-sub'); if (sub) sub.innerText = '';
+                const av = document.getElementById('animation-view'); if (av) av.style.display = 'none';
+                const nb = document.getElementById('btn-anim-next'); if (nb) nb.classList.remove('is-visible');
+            },
+
+            play: async function(island, opt) {
+                opt = opt || {};
+                /* 重複啟動防護：同一座島在 0.8 秒內被重複觸發（連點、重複事件）只會有一份動畫；重播與「重新載入」會明確傳 force */
+                if (!opt.force && this.isPlaying && this.island === island && this._startedAt && Date.now() - this._startedAt < 800) return;
+                this.stopAll(); Narrator.resetHealth(); this.isPlaying = true; this.island = island; this._startedAt = Date.now(); const rid = this.runId; QF.state = 'ANIMATION';
                 document.getElementById('animation-view').style.display = 'flex'; document.getElementById('interactive-view').style.display = 'none'; document.getElementById('word-problem-view').style.display = 'none';
                 const stage = document.getElementById('theater-stage'); stage.classList.toggle('is-wp', island === "應用題島"); const sub = document.getElementById('theater-sub'); sub.style.visibility = this.captionsOn ? 'visible' : 'hidden';
                 const nextBtn = document.getElementById('btn-anim-next'); if (nextBtn) nextBtn.classList.remove('is-visible');
+                this.showLoading(stage);
+                let ready; try { ready = await Promise.race([this.preload(island, rid), delay(this.LOAD_MAX_MS).then(function () { return { ok: false, reason: 'timeout' }; })]); } catch (e) { ready = { ok: false, reason: String(e && e.message || e) }; }
+                if (!this.alive(rid)) return;
+                if (!ready.ok) { this.showFailure(stage, ready.reason); return; }
+                stage.classList.toggle('is-wp', island === "應用題島"); stage.innerHTML = '';
+                try { await this.playScenes(island, rid, stage, nextBtn); }
+                catch (e) { console.error('[animation]', e); if (this.alive(rid)) this.showFailure(stage, 'scene:' + String(e && e.message || e)); }
+            },
+            playScenes: async function (island, rid, stage, nextBtn) {
                 const S = (t, a) => this.step(rid, t, a); const W = (ms) => this.wait(ms, rid); const $ = (id) => document.getElementById(id);
                 const P = (n, a) => this.prop(n, a); const A = (id, art, l, t, x) => this.actor(id, art, l, t, x); const EQ = (t) => this.eq(t);
                 let finished = false;
@@ -126,7 +197,7 @@
         // 結束動畫（按「換我試試看」或「跳過動畫」）。冪等：重複呼叫不會多切一題
         function endAnimation() {
             const av = document.getElementById('animation-view'); if (!av || av.style.display !== 'flex') return;
-            AnimationEngine.stopAll(); av.style.display = 'none';
+            AnimationEngine.cleanup(); av.style.display = 'none';
             const nb = document.getElementById('btn-anim-next'); if (nb) nb.classList.remove('is-visible');
             GameFlowController.loadNextQuestion(); renderUI();
         }

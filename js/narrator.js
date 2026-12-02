@@ -9,7 +9,10 @@
             watchdogExtraMs: 1800,        // 預估最長時長之外再加的備援時間（1.5~2 秒）
             estMsPerChar: 420,            // 備援用：每字最長預估毫秒（rate=1 時）
             noTtsMsPerChar: 260,          // 瀏覽器完全不支援語音時，字幕停留的估計時間
-            voiceWaitMs: 1200             // 等待語音清單載入的上限
+            voiceWaitMs: 1200,            // 等待語音清單載入的上限
+            startWatchMs: 3500,           // 階段 10 修正版：交給語音引擎後，超過這麼久還沒開始念，就當作這一句沒有聲音，改用字幕停留時間（不卡住）
+            afterCancelMs: 120,           // 階段 10 修正版：cancel() 之後隔一小段時間才 speak()（Chrome 在 cancel 後立刻 speak 偶爾會被吞掉）
+            degradeAfter: 2               // 連續幾句都沒開始念，這一次動畫剩下的句子就不再等語音，直接用字幕
         };
         const KEY_CONFIG = { lockMs: 350 };                       // Enter 防連按（300~500ms）
         const LIGHTHOUSE_CONFIG = { zones: ['LEARNING', 'PRACTICE', 'MASTERY'], celebrateMs: 2200, lampMs: 1500 };
@@ -20,8 +23,8 @@
         //  而且動畫用固定 delay() 換場，語速一慢就搶先轉場。
         // ==========================================================================
         const Narrator = {
-            epoch: 0, seq: 0, queue: Promise.resolve(), cur: null, voiceP: null, log: [],
-            supported: function () { try { return typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined'; } catch (e) { return false; } },
+            epoch: 0, seq: 0, queue: Promise.resolve(), cur: null, voiceP: null, log: [], lastCancelAt: 0, nostart: 0, degraded: false,
+            supported: function () { try { return typeof window !== 'undefined' && 'speechSynthesis' in window && !!window.speechSynthesis && typeof SpeechSynthesisUtterance !== 'undefined'; } catch (e) { return false; } },
             // 字幕保留原文；念出來的版本把算式符號換成口語、移除表情符號與括號
             toSpoken: function (t) {
                 let s = String(t == null ? '' : t).replace(/[「」『』]/g, '');
@@ -43,7 +46,10 @@
                 return this.voiceP;
             },
             // 取消全部（只有學生按跳過／離開動畫頁／重播才呼叫）
-            cancelAll: function () { this.epoch++; this.cur = null; try { if (this.supported()) window.speechSynthesis.cancel(); } catch (e) { } },
+            cancelAll: function () { this.epoch++; this.cur = null; this.queue = Promise.resolve(); this.lastCancelAt = Date.now();   /* 新的旁白不再排在被取消的舊旁白後面（舊的醒來發現 epoch 不同就自己結束） */
+                try { if (this.supported()) window.speechSynthesis.cancel(); } catch (e) { } },
+            // 每次進入動畫時重新檢查語音（上一次沒聲音，不代表這一次也沒有）
+            resetHealth: function () { this.nostart = 0; this.degraded = false; },
             // 念一句。resolve(true)＝完整念完且停頓結束；resolve(false)＝被取消（舊事件，呼叫端必須停止推進場景）
             say: function (text) {
                 const epoch = this.epoch; const id = ++this.seq; const self = this;
@@ -56,25 +62,31 @@
                 if (epoch !== this.epoch) return false;
                 const cfg = NARRATION_CONFIG; const spoken = this.toSpoken(text); const self = this;
                 const rec = { id: id, text: text, spoken: spoken, startAt: null, endedAt: null, transitionAt: null, how: '' }; this.log.push(rec); if (this.log.length > 200) this.log.shift();
-                if (!this.supported()) {
-                    rec.startAt = Date.now(); await delay(spoken.length * cfg.noTtsMsPerChar); rec.endedAt = Date.now(); rec.how = 'no-tts';
+                if (!this.supported() || this.degraded) {
+                    rec.startAt = Date.now(); await delay(spoken.length * cfg.noTtsMsPerChar); rec.endedAt = Date.now(); rec.how = this.degraded ? 'caption-only' : 'no-tts';
                 } else {
                     const voice = await this.getVoice(); if (epoch !== this.epoch) return false;
+                    const gap = cfg.afterCancelMs - (Date.now() - this.lastCancelAt); if (gap > 0) { await delay(gap); if (epoch !== this.epoch) return false; }
+                    try { if (window.speechSynthesis.paused) window.speechSynthesis.resume(); } catch (e) { }
                     const how = await new Promise(function (resolve) {
-                        let done = false; let wd = null;
-                        const finish = function (h) { if (done) return; done = true; clearTimeout(wd); resolve(h); };
-                        const u = new SpeechSynthesisUtterance(spoken); u.lang = cfg.lang; u.rate = cfg.rate; u.pitch = cfg.pitch; if (voice) u.voice = voice;
-                        u.onstart = function () { rec.startAt = Date.now(); };
+                        let done = false; let wd = null, sw = null, started = false;
+                        const finish = function (h) { if (done) return; done = true; clearTimeout(wd); clearTimeout(sw); resolve(h); };
+                        let u = null;
+                        try { u = new SpeechSynthesisUtterance(spoken); u.lang = cfg.lang; u.rate = cfg.rate; u.pitch = cfg.pitch; } catch (e) { console.warn('[Narrator] 無法建立語音物件，改用字幕', id); finish('error:utterance'); return; }
+                        try { if (voice) u.voice = voice; } catch (e) { /* 語音物件失效（例如語音清單剛更新）：不指定語音，用瀏覽器預設，仍然可以念 */ }
+                        u.onstart = function () { started = true; clearTimeout(sw); rec.startAt = Date.now(); };
                         u.onend = function () { finish('end'); };
                         u.onerror = function (e) { finish(epoch !== self.epoch ? 'cancel' : 'error:' + (e && e.error)); };
                         wd = setTimeout(function () { console.warn('[Narrator] watchdog：onend 沒有觸發', id); finish('watchdog'); }, spoken.length * cfg.estMsPerChar / cfg.rate + cfg.watchdogExtraMs);
+                        sw = setTimeout(function () { if (!started) { console.warn('[Narrator] 語音沒有開始，改用字幕', id); finish('nostart'); } }, cfg.startWatchMs);
                         self.cur = u; rec.startAt = Date.now();             // 保留參照，避免瀏覽器回收物件造成 onend 不觸發
                         try { window.speechSynthesis.speak(u); } catch (e) { finish('error:speak'); }
                     });
                     rec.endedAt = Date.now(); rec.how = how;
                     if (epoch !== this.epoch) return false;
-                    if (how === 'watchdog') { try { window.speechSynthesis.cancel(); } catch (e) { } }
-                    if (how.indexOf('error') === 0) await delay(spoken.length * cfg.noTtsMsPerChar);   // 語音失敗：讓字幕停留足夠閱讀時間，不卡住
+                    if (how === 'watchdog' || how === 'nostart') { try { window.speechSynthesis.cancel(); this.lastCancelAt = Date.now(); } catch (e) { } }
+                    if (how === 'nostart') { this.nostart++; if (this.nostart >= cfg.degradeAfter) this.degraded = true; } else if (how === 'end') this.nostart = 0;
+                    if (how.indexOf('error') === 0 || how === 'nostart') await delay(spoken.length * cfg.noTtsMsPerChar);   // 語音失敗：讓字幕停留足夠閱讀時間，不卡住
                 }
                 if (epoch !== this.epoch) return false;
                 await delay(cfg.pauseMs); if (epoch !== this.epoch) return false;

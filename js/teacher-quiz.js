@@ -25,13 +25,56 @@ const TeacherQuiz = (function () {
         return r || { status: 'error', message: '沒有收到回應' };
     }
 
-    /* ---------- 教師首頁入口：後端功能有開才顯示 ---------- */
-    async function onHome() {
-        const box = $('th-quiz'); if (!box) return;
-        box.hidden = true; S.avail = null;
-        const r = await call({ action: 'quiz_list' });
-        if (r && r.status === 'success') { S.avail = true; box.hidden = false; } else { S.avail = false; box.hidden = true; }
+    /* ---------- 教師首頁入口（階段 10 修正版） ----------
+       入口卡片一律先畫好、位置固定；旗標結果回來之前顯示「功能載入中…」，不先假設功能是關的。
+       只呼叫輕量的 quiz_status（只讀旗標與資料表標題列），不讀題庫、測驗、學生與作答資料。
+       舊版後端沒有 quiz_status 時，退回舊作法（quiz_list）。登出、換帳號或重新載入後，較早送出的回應一律丟棄。 */
+    const HOME_IDS = ['th-quiz-new', 'th-quiz-bank', 'th-quiz-list', 'th-quiz-results'];
+    const NEED_LIST = { 'th-quiz-list': 1, 'th-quiz-results': 1 };            // 需要班級與任務環境
+    let homeSeq = 0;
+    function homeStatus(text, retry) {
+        const box = $('th-status'), t = $('th-status-text'), b = $('th-reload'); if (!box) return;
+        if (t) t.textContent = text || ''; if (b) b.hidden = !retry; box.hidden = !text;
     }
+    function homeUi(state, flags) {
+        const box = $('th-quiz'); if (!box) return;
+        flags = flags || {};
+        box.setAttribute('data-state', state); S.avail = state === 'on'; S.availList = state === 'on' && !!flags.list;
+        HOME_IDS.forEach(function (id) {
+            const b = $(id); if (!b) return; const d = b.querySelector('.th-entry__desc');
+            let usable = state === 'on' && (!NEED_LIST[id] || flags.list), txt;
+            if (usable) txt = d ? d.getAttribute('data-desc') : '';
+            else if (state === 'loading') txt = '功能載入中…';
+            else if (state === 'error') txt = '暫時無法載入';
+            else txt = '尚未開放';
+            if (d) d.textContent = txt;
+            if (usable) b.removeAttribute('aria-disabled'); else b.setAttribute('aria-disabled', 'true');
+        });
+        if (state === 'error') homeStatus('暫時無法確認老師出題功能是否開放，請按「重新載入」。', true);
+        else if (state === 'off') homeStatus('老師出題功能目前尚未開放。', false);
+        else if (state === 'on' && !flags.list) homeStatus('題庫與草稿可以使用；任務／測驗清單與作答結果需要先開放班級與任務功能。', false);
+        else homeStatus('', false);
+    }
+    async function onHome() {
+        const my = ++homeSeq, tk = token();
+        homeUi('loading');
+        let r = await call({ action: 'quiz_status' });
+        if (my !== homeSeq || token() !== tk) return;                  // 已登出、換帳號或重新載入：丟棄舊回應
+        if (r && r.code === 'UNKNOWN_ACTION') {                         // 舊版後端：沒有 quiz_status
+            r = await call({ action: 'quiz_list' });
+            if (my !== homeSeq || token() !== tk) return;
+            if (r && r.status === 'success') homeUi('on', { list: true }); else if (r && (r.code === 'FEATURE_OFF')) homeUi('off'); else if (r) homeUi('error');
+            return;
+        }
+        if (!r) return;                                                 // 登入已逾時：TeacherPortal 已處理
+        if (r.status === 'success' && r.quiz) {
+            if (!r.quiz.enabled) homeUi('off');
+            else if (!r.quiz.ready) homeUi('off');
+            else homeUi('on', { list: !!r.quiz.list_ready });
+        } else if (r.status === 'error' && r.code === 'DEMO') homeUi('off');
+        else homeUi('error');
+    }
+    function reloadHome() { return onHome(); }
 
     /* ---------- 畫面骨架 ---------- */
     function ensure() {
@@ -66,10 +109,10 @@ const TeacherQuiz = (function () {
         if (v !== 'builder') S.B = null;
         go();
     }
-    function open() { ensure(); show('list'); }
-    function openNew() { ensure(); S.B = newDraft(); show('builder'); }
-    function openBank() { ensure(); show('bank'); }
-    function openResults() { ensure(); show('results'); }
+    function open() { if (S.avail !== true || S.availList !== true) return; ensure(); show('list'); }
+    function openNew() { if (S.avail !== true) return; ensure(); S.B = newDraft(); show('builder'); }
+    function openBank() { if (S.avail !== true) return; ensure(); show('bank'); }
+    function openResults() { if (S.avail !== true || S.availList !== true) return; ensure(); show('results'); }
 
     /* ---------- 草稿資料 ---------- */
     function newItem(over) { return Object.assign({ _k: ++S.key, content: '', correct_answer: '', qtype: 'short', options: ['', ''], points: '', explanation: '', context: '', op: '', difficulty: '', tags: [], gen_meta: null, source: 'manual', answer_confirmed: false, preview: false }, over || {}); }
@@ -304,7 +347,11 @@ const TeacherQuiz = (function () {
         box.appendChild(U.lifeRing('讀取班級…'));
         const lc = await loadClasses(); U.clear(box); box.appendChild(U.el('h2', 'qz-h', already ? '指派給其他班級' : '指派給班級'));
         if (lc.err) { box.appendChild(U.stateBox('error', lc.err)); return; }
-        if (!lc.classes.length) { box.appendChild(U.stateBox('empty', '你還沒有使用中的班級。可以先保留成草稿，之後再指派。')); return; }
+        if (!lc.classes.length) {
+            box.appendChild(U.stateBox('empty', '你還沒有使用中的班級，所以現在還不能發布給學生。這份測驗已經存成草稿，建立班級後再回來發布就可以了。'));
+            box.appendChild(U.btn('先去建立班級', function () { if (typeof TeacherClass !== 'undefined') TeacherClass.open(); }, 'ds-btn ds-btn--gold ds-btn--sm', 'tq-make-class'));
+            return;
+        }
         const B = S.B, assigned = {}; (B.assignments || []).forEach(function (a) { if (a.status === 'open') assigned[a.class_id] = 1; });
         const fs = U.el('fieldset', 'qz-fs'); fs.appendChild(U.el('legend', null, '選擇班級（可複選）'));
         lc.classes.forEach(function (c) {
@@ -540,6 +587,6 @@ const TeacherQuiz = (function () {
         load();
     }
 
-    function reset() { S.view = ''; S.B = null; S.classes = null; S.avail = null; S.busy = false; S.saving = false; S.cur = null; S.bank = { page: 1, filters: {} }; U.closeAllModals(); const m = $('tq-main'); if (m) m.textContent = ''; const b = $('th-quiz'); if (b) b.hidden = true; }
-    return { onHome: onHome, open: open, openNew: openNew, openBank: openBank, openResults: openResults, reset: reset, show: show, _state: S };
+    function reset() { S.view = ''; S.B = null; S.classes = null; S.avail = null; S.availList = null; S.busy = false; S.saving = false; S.cur = null; S.bank = { page: 1, filters: {} }; U.closeAllModals(); const m = $('tq-main'); if (m) m.textContent = ''; homeSeq++; homeUi('loading'); }
+    return { onHome: onHome, reloadHome: reloadHome, open: open, openNew: openNew, openBank: openBank, openResults: openResults, reset: reset, show: show, _state: S };
 })();

@@ -79,7 +79,7 @@
                 if (targetZone === "LEARNING") {
                     AnimationEngine.play(selectedIslandForModal).catch(e => console.error('[animation]', e));
                 } else {
-                    AnimationEngine.isPlaying = false;
+                    AnimationEngine.cleanup();
                     document.getElementById('animation-view').style.display = 'none';
                     GameFlowController.loadNextQuestion(); renderUI();
                 }
@@ -90,4 +90,4 @@
             }
         }
 
-        function backToMap() { IslandUI.hideResult(); AnimationEngine.stopAll(); QF.state = 'IDLE'; QF.busy = false; QuestionKeys.detach(); EffectEngine.updateMap(); switchScreen('screen-map'); LighthouseSystem.celebrate(); }
+        function backToMap() { IslandUI.hideResult(); AnimationEngine.cleanup(); QF.state = 'IDLE'; QF.busy = false; QuestionKeys.detach(); EffectEngine.updateMap(); switchScreen('screen-map'); LighthouseSystem.celebrate(); }

@@ -8,6 +8,10 @@ const TeacherClass = (function () {
     const $ = function (id) { return document.getElementById(id); };
     const token = function () { return (AuthSession.teacher && AuthSession.teacher.token) || ''; };
     const st = { list: null, cls: null, roster: null, tab: 'students', busy: false, verified: false, l2: null, panel: null };
+    /* 階段 10 修正版：建立班級的狀態。rid 是「這一次建立班級操作」的識別碼（後端用教師＋rid 辨識重送，不會多建班級）。
+       uncertain＝上一次沒收到明確結果（逾時、斷線），重新嘗試時沿用同一個 rid，讓後端回報原本建立的班級。 */
+    const CREATE_SLOW_MS = 15000, CREATE_HARD_MS = 45000;
+    const cr = { busy: false, seq: 0, rid: '', sig: '', uncertain: false, slowTimer: 0 };
 
     function el(tag, props, kids) {
         const e = document.createElement(tag);
@@ -33,6 +37,7 @@ const TeacherClass = (function () {
         const props = { type: 'text', id: id, class: 'ds-input', autocomplete: 'off', spellcheck: 'false' };
         if (opt.maxlength) props.maxlength = String(opt.maxlength);
         if (opt.placeholder) props.placeholder = opt.placeholder;
+        if (id === 'tcl-name' || id === 'tcl-school' || id === 'tcl-year') props.onkeydown = function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); doCreate(); } };
         return el('div', { class: 'ds-field' }, [el('label', { class: 'ds-label', for: id, text: label }), el('input', props)]);
     }
     function fmt(iso) { return String(iso || '').replace('T', ' ').slice(0, 16); }
@@ -53,14 +58,15 @@ const TeacherClass = (function () {
     async function call(payload, msgId) {
         if (typeof GAS_URL !== 'string' || GAS_URL.indexOf('http') !== 0) { say(msgId || 'tcl-msg', '目前是示範模式（沒有連到後端），班級功能需要連線後才能使用。'); return null; }
         if (!AuthSession.teacher) { lost(); return null; }
-        if (st.busy || (typeof Loading !== 'undefined' && Loading.busy)) { say(msgId || 'tcl-msg', '上一個動作還在處理中，請稍候再按一次。'); return null; }
-        st.busy = true;
+        const isRead = /^(list_|get_)/.test(String(payload.action));   /* 唯讀的查詢不互相擋（背景載入轉班申請時，不能讓使用者的點擊被擋掉） */
+        if (!isRead && (st.busy || (typeof Loading !== 'undefined' && Loading.busy))) { return null; }   /* 寫入類動作重複點擊：靜默忽略（不再提示「再按一次」） */
+        if (!isRead) st.busy = true;
         try {
             const r = await apiCall(Object.assign({ token: token() }, payload));
             if (r && r.code === 'SESSION_INVALID') { lost(); return null; }
             return r || { status: 'error', message: '連線失敗，請檢查網路後再試一次' };
         } catch (e) { console.error(e); return { status: 'error', message: '連線失敗，請檢查網路後再試一次' }; }
-        finally { st.busy = false; }
+        finally { if (!isRead) st.busy = false; }
     }
 
     /* ---------- 班級清單畫面 ---------- */
@@ -69,12 +75,24 @@ const TeacherClass = (function () {
         mkScreen('screen-tc-list', '我的班級', [
             para('學生要自己輸入班級代碼並按確認，才會加入你的班級；你沒有辦法把學生加進班級，也搜尋不到沒加入的學生。'),
             el('div', { id: 'tcl-limits', class: 'tp-note' }),
-            el('div', { id: 'tcl-create', class: 'tc-form' }, [
-                inputRow('tcl-name', '班級名稱（1～20 個字）', { maxlength: 20, placeholder: '例如: 三年一班' }),
-                inputRow('tcl-school', '學校名稱（選填，預設用你的學校）', { maxlength: 40 }),
-                inputRow('tcl-year', '學年度（選填，例如 115）', { maxlength: 4 }),
-                btn('建立班級', 'ds-btn--gold', function () { doCreate(this); }, 'tcl-create-btn')
+            el('div', { id: 'tcl-create', class: 'tc-create' }, [
+                el('div', { class: 'tc-form tc-create__form' }, [
+                    inputRow('tcl-name', '班級名稱（1～20 個字）', { maxlength: 20, placeholder: '例如: 三年一班' }),
+                    inputRow('tcl-school', '學校名稱（選填，預設用你的學校）', { maxlength: 40 }),
+                    inputRow('tcl-year', '學年度（選填，例如 115）', { maxlength: 4 }),
+                    btn('建立班級', 'ds-btn--gold', function () { doCreate(); }, 'tcl-create-btn'),
+                    el('div', { id: 'tcl-progress', class: 'tc-progress', role: 'status', 'aria-live': 'polite', hidden: '' }),
+                    el('div', { id: 'tcl-fail', class: 'tc-fail', role: 'alert', hidden: '' }, [
+                        el('p', { id: 'tcl-fail-text', class: 'tc-fail__t' }),
+                        btn('重新嘗試', 'ds-btn--gold', function () { doCreate(); }, 'tcl-retry')
+                    ])
+                ]),
+                el('aside', { class: 'tc-create__help', id: 'tcl-help', 'aria-labelledby': 'tcl-help-h' }, [
+                    el('h2', { class: 'tc-create__h', id: 'tcl-help-h', text: '建立班級後可以做什麼' }),
+                    el('ul', { class: 'tc-create__ul' }, ['取得班級代碼', '邀請學生加入', '建立任務或測驗', '查看全班學習進度'].map(function (t) { return el('li', { text: t }); }))
+                ])
             ]),
+            el('div', { id: 'tcl-done', class: 'tc-done', role: 'status', hidden: '' }),
             errLine('tcl-msg'),
             el('div', { id: 'tcl-list', class: 'tc-cards' }),
             el('div', { id: 'tcl-xfer' }),
@@ -92,8 +110,9 @@ const TeacherClass = (function () {
     }
 
     function openFromHome() { build(); openList(); }
-    async function openList() {
+    async function openList(opt) {
         build(); closePanel(); say('tcl-msg', ''); open('screen-tc-list');
+        if (!(opt && opt.keepDone)) { const d = $('tcl-done'); if (d) d.hidden = true; }
         const r = await call({ action: 'list_teacher_classes' }, 'tcl-msg'); if (!r) return;
         if (r.status !== 'success') {
             const off = r.code === 'FEATURE_OFF' || r.code === 'SCHEMA_NOT_READY';
@@ -122,17 +141,100 @@ const TeacherClass = (function () {
             box.appendChild(card);
         });
     }
-    async function doCreate(b) {
+    function newRid() {
+        let hex = '';
+        try { const a = new Uint8Array(16); (window.crypto || window.msCrypto).getRandomValues(a); a.forEach(function (n) { hex += (n < 16 ? '0' : '') + n.toString(16); }); }
+        catch (e) { for (let i = 0; i < 32; i++) hex += Math.floor(Math.random() * 16).toString(16); }
+        return 'c' + hex;
+    }
+    function clearSlow() { if (cr.slowTimer) { clearTimeout(cr.slowTimer); cr.slowTimer = 0; } }
+    function lifebuoy() {
+        const src = document.querySelector('#loading .lf'); const w = el('div', { class: 'tc-progress__lf', 'aria-hidden': 'true' });
+        if (src) { const c = src.cloneNode(true); c.classList.add('tc-lf'); w.appendChild(c); }
+        return w;
+    }
+    function setCreating(on) {
+        const b = $('tcl-create-btn'), box = $('tcl-progress'), fail = $('tcl-fail');
+        ['tcl-name', 'tcl-school', 'tcl-year'].forEach(function (id) { const e = $(id); if (e) e.readOnly = on; });
+        if (b) { b.disabled = on; if (on) b.setAttribute('aria-busy', 'true'); else b.removeAttribute('aria-busy'); b.textContent = on ? '正在建立班級…' : '建立班級'; }
+        if (box) {
+            box.textContent = '';
+            if (on) { box.appendChild(lifebuoy()); box.appendChild(el('p', { id: 'tcl-progress-t', class: 'tc-progress__t', text: '正在建立班級，請稍候，不需要重複點擊。' })); }
+            box.hidden = !on;
+        }
+        if (on && fail) fail.hidden = true;
+    }
+    function showFail(text) {
+        const f = $('tcl-fail'); if (!f) return;
+        say('tcl-fail-text', text); f.hidden = false;
+    }
+    function showDone(c) {
+        const box = $('tcl-done'); if (!box) return; box.textContent = '';
+        box.appendChild(el('h2', { class: 'tc-done__h', text: '班級建立成功' }));
+        box.appendChild(el('p', { class: 'tc-done__name' }, [document.createTextNode('班級名稱　'), el('strong', { id: 'tcl-done-name', text: c.class_name })]));
+        box.appendChild(el('p', { class: 'tc-code-line' }, [document.createTextNode('班級代碼　'), el('code', { class: 'sp-code tc-code', id: 'tcl-done-code', text: c.class_code })]));
+        const row = el('div', { class: 'tc-done__acts' });
+        const cp = btn('複製班級代碼', 'ds-btn--gold', function () { copyCode(c.class_code, cp); }, 'tcl-done-copy');
+        row.appendChild(cp);
+        row.appendChild(btn('查看班級', 'ds-btn--sea', function () { openClass(c.class_id); }, 'tcl-done-open'));
+        row.appendChild(btn('回教師首頁', 'ds-btn--ghost', function () { open('screen-teacher-home'); }, 'tcl-done-home'));
+        box.appendChild(row);
+        box.appendChild(el('p', { id: 'tcl-done-note', class: 'tp-hint', role: 'status' }));
+        box.hidden = false;
+        try { box.scrollIntoView({ block: 'nearest' }); } catch (e) { /* 舊瀏覽器略過 */ }
+    }
+    function copyCode(code, b) {
+        const ok = function () { say('tcl-done-note', '已複製班級代碼。'); }, no = function () { say('tcl-done-note', '無法自動複製，請直接抄下上面的班級代碼。'); };
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(code).then(ok, no); return; }
+        } catch (e) { /* 改用下面的備援 */ }
+        try {
+            const t = el('textarea', { 'aria-hidden': 'true', tabindex: '-1', style: 'position:fixed;left:-9999px;top:0;' }); t.value = code; document.body.appendChild(t); t.select();
+            const done = document.execCommand && document.execCommand('copy'); t.remove(); if (done) ok(); else no();
+        } catch (e) { no(); }
+    }
+    async function doCreate() {
+        if (cr.busy) return;                                   /* 連點、連按 Enter：只會送出一次，也不顯示任何會誘導重按的訊息 */
         say('tcl-msg', '');
         const name = val('tcl-name').trim(); if (!name) { say('tcl-msg', '請輸入班級名稱。'); return; }
+        if (typeof GAS_URL !== 'string' || GAS_URL.indexOf('http') !== 0) { say('tcl-msg', '目前是示範模式（沒有連到後端），班級功能需要連線後才能使用。'); return; }
+        if (!AuthSession.teacher) { lost(); return; }
         const payload = { action: 'create_class', class_name: name };
         const school = val('tcl-school').trim(); if (school) payload.school_name = school;
         const year = val('tcl-year').trim(); if (year) payload.school_year = year;
-        b.disabled = true; const r = await call(payload, 'tcl-msg'); b.disabled = false; if (!r) return;
-        if (r.status !== 'success') { say('tcl-msg', r.message || '無法建立班級。'); return; }
-        ['tcl-name', 'tcl-school', 'tcl-year'].forEach(function (id) { const e = $(id); if (e) e.value = ''; });
-        await openList(); say('tcl-msg', '已建立「' + r.class.class_name + '」。把班級代碼告訴學生就可以了。');
+        const sig = [payload.class_name, payload.school_name || '', payload.school_year || ''].join('\u0001');
+        if (!(cr.rid && cr.uncertain && cr.sig === sig)) cr.rid = newRid();       /* 上次結果不確定、內容沒改：沿用同一個識別碼，後端會回報原本建立的班級 */
+        cr.sig = sig; cr.uncertain = false; payload.request_id = cr.rid;
+        cr.busy = true; const my = ++cr.seq, owner = token();
+        const done = $('tcl-done'); if (done) done.hidden = true;
+        setCreating(true);
+        clearSlow();
+        cr.slowTimer = setTimeout(function () { if (cr.seq === my && cr.busy) say('tcl-progress-t', '連線時間較長，系統仍在確認建立結果，請勿重複點擊。'); }, CREATE_SLOW_MS);
+        let r, hard = 0;
+        try {
+            r = await Promise.race([
+                apiCall(Object.assign({ token: owner }, payload)),
+                new Promise(function (resolve) { hard = setTimeout(function () { resolve({ status: 'error', code: 'TIMEOUT', message: '連線逾時' }); }, CREATE_HARD_MS); })
+            ]);
+        } catch (e) { console.error(e); r = { status: 'error', code: 'NETWORK', message: '連線失敗' }; }
+        clearTimeout(hard); clearSlow();
+        if (cr.seq !== my || token() !== owner || !AuthSession.teacher) return;   /* 已登出或換了帳號：這個回應不寫入任何畫面 */
+        cr.busy = false; setCreating(false);
+        if (r && r.code === 'SESSION_INVALID') { lost(); return; }
+        if (r && r.status === 'success' && r.class) {
+            cr.rid = ''; cr.uncertain = false; cr.sig = '';
+            ['tcl-name', 'tcl-school', 'tcl-year'].forEach(function (id) { const e = $(id); if (e) e.value = ''; });
+            showDone(r.class);
+            await openList({ keepDone: true });
+            if (cr.seq !== my || token() !== owner) return;
+            say('tcl-msg', '已建立「' + r.class.class_name + '」。把班級代碼告訴學生就可以了。');
+            return;
+        }
+        const noAnswer = !r || r.status === 'offline' || !r.code || r.code === 'TIMEOUT' || r.code === 'NETWORK';
+        if (noAnswer) { cr.uncertain = true; showFail('這次連線沒有成功，還不確定班級有沒有建立。按「重新嘗試」會先確認剛才那一次，不會多建一個班級。'); return; }
+        showFail((r && r.message) || '無法建立班級。');
     }
+
 
     /* ---------- 轉班申請 ---------- */
     async function loadTransfers() {
@@ -388,6 +490,8 @@ const TeacherClass = (function () {
     }
 
     function reset() {
+        cr.seq++; cr.busy = false; cr.rid = ''; cr.sig = ''; cr.uncertain = false; clearSlow();
+        { const d = $('tcl-done'); if (d) { d.textContent = ''; d.hidden = true; } const f = $('tcl-fail'); if (f) f.hidden = true; if ($('tcl-create-btn')) setCreating(false); }
         st.list = null; st.cls = null; st.roster = null; st.tab = 'students'; st.busy = false; st.verified = false; st.l2 = null; st.panel = null;
         ['tcl-name', 'tcl-school', 'tcl-year'].forEach(function (id) { const e = $(id); if (e) e.value = ''; });
         ['tcl-list', 'tcl-xfer', 'tcc-head', 'tcc-tools', 'tcc-tabs', 'tcc-table-wrap', 'tcp-secret'].forEach(function (id) { const e = $(id); if (e) e.textContent = ''; });

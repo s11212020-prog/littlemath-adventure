@@ -89,6 +89,19 @@
                     case "MD_FIRST": return `① 先算乘法：${b} × ${c} ＝ ${b * c}\n② 算式變成：${a} ＋ ${b * c} － ${d}，再由左往右算，輸入答案`;
                     case "PAREN_AS_SUB": return `① 先算括號：${a} － ${b} ＝ ${a - b}\n② 再算：${a - b} × ${c}，輸入答案`;
                     case "PAREN_DIV_MUL": return `① 先算括號：${a} － ${b} ＝ ${a - b}\n② 再由左往右：${a - b} ÷ ${c} ＝ ${(a - b) / c}\n③ 最後算：${(a - b) / c} × ${d}，輸入答案`;
+                    /* 階段 10 修正版：四則運算島的括號題型（括號在算式前段、中段、後段）。每一步都由同一份參數算出。 */
+                    case "PAREN_ADD_MUL": return `① 先算括號：${a} ＋ ${b} ＝ ${a + b}\n② 再算：${a + b} × ${c}，輸入答案`;
+                    case "PAREN_DIV_ADD": return `① 先算括號：${a} ÷ ${b} ＝ ${a / b}\n② 再算：${a / b} ＋ ${c}，輸入答案`;
+                    case "MUL_PAREN_SUB": return `① 先算括號：${b} － ${c} ＝ ${b - c}\n② 再算：${a} × ${b - c}，輸入答案`;
+                    case "DIV_PAREN_ADD": return `① 先算括號：${b} ＋ ${c} ＝ ${b + c}\n② 再算：${a} ÷ ${b + c}，輸入答案`;
+                    case "DIV_PAREN_SUB": return `① 先算括號：${b} － ${c} ＝ ${b - c}\n② 再算：${a} ÷ ${b - c}，輸入答案`;
+                    case "SUB_PAREN_MUL": return `① 先算括號：${b} × ${c} ＝ ${b * c}\n② 再算：${a} － ${b * c}，輸入答案`;
+                    case "PAREN_ADD_MUL_SUB": return `① 先算括號：${a} ＋ ${b} ＝ ${a + b}\n② 再算乘法：${a + b} × ${c} ＝ ${(a + b) * c}\n③ 最後算：${(a + b) * c} － ${d}，輸入答案`;
+                    case "MUL_PAREN_ADD_SUB": return `① 先算括號：${b} ＋ ${c} ＝ ${b + c}\n② 再算乘法：${a} × ${b + c} ＝ ${a * (b + c)}\n③ 最後算：${a * (b + c)} － ${d}，輸入答案`;
+                    case "ADD_PAREN_SUB_MUL": return `① 先算括號：${b} － ${c} ＝ ${b - c}\n② 再算乘法：${b - c} × ${d} ＝ ${(b - c) * d}\n③ 最後算：${a} ＋ ${(b - c) * d}，輸入答案`;
+                    case "SUB_PAREN_ADD_DIV": return `① 先算括號：${b} ＋ ${c} ＝ ${b + c}\n② 再算除法：${b + c} ÷ ${d} ＝ ${(b + c) / d}\n③ 最後算：${a} － ${(b + c) / d}，輸入答案`;
+                    case "ADD_MUL_PAREN": return `① 先算括號：${c} － ${d} ＝ ${c - d}\n② 再算乘法：${b} × ${c - d} ＝ ${b * (c - d)}\n③ 最後算：${a} ＋ ${b * (c - d)}，輸入答案`;
+                    case "MUL_SUB_PAREN_ADD": return `① 先算括號：${c} ＋ ${d} ＝ ${c + d}\n② 再算乘法：${a} × ${b} ＝ ${a * b}\n③ 最後算：${a * b} － ${c + d}，輸入答案`;
                     default: return "把題目拆成小步驟，一步一步慢慢算。";
                 }
             }
@@ -149,6 +162,99 @@
         // ==========================================================================
         //  題庫引擎（每島 4 個難度；所有答案由同一份參數計算，並先驗證才出題）
         // ==========================================================================
+        // ==========================================================================
+        //  四則運算島：括號題型（階段 10 修正版）
+        //  括號只出現在這座島。算式 token 以空白分隔，括號是獨立的 token，例如「( 8 + 4 ) × 2」。
+        //  位置：front＝括號從算式最前面開始；back＝括號在算式最後結束；mid＝兩端都不是。
+        //  每一題都經過 ExprGuard 用另一套「依運算順序、逐步精確計算」的方法驗算：沒有除以 0、每次除法都整除、
+        //  任何一步都不是負數或小數，答案和題目參數算出的一致，才會出題。
+        // ==========================================================================
+        const ExprGuard = {
+            // 依「括號 → 乘除 → 加減；同級由左往右」計算 token 陣列；遇到除以 0、不整除、負數、小數就回傳 null
+            evalTokens: function (tokens) {
+                let pos = 0;
+                const num = function () {
+                    const t = tokens[pos];
+                    if (t === "(") { pos++; const v = sum(); if (v === null || tokens[pos] !== ")") return null; pos++; return v; }
+                    if (!/^\d+$/.test(String(t))) return null; pos++; return parseInt(t, 10);
+                };
+                const prod = function () {
+                    let v = num(); if (v === null) return null;
+                    while (tokens[pos] === "×" || tokens[pos] === "÷" || tokens[pos] === "*" || tokens[pos] === "/") {
+                        const op = tokens[pos++], r = num(); if (r === null) return null;
+                        if (op === "×" || op === "*") v = v * r; else { if (r === 0 || v % r !== 0) return null; v = v / r; }
+                    }
+                    return v;
+                };
+                const sum = function () {
+                    let v = prod(); if (v === null) return null;
+                    while (tokens[pos] === "+" || tokens[pos] === "-" || tokens[pos] === "－" || tokens[pos] === "＋") {
+                        const op = tokens[pos++], r = prod(); if (r === null) return null;
+                        v = (op === "+" || op === "＋") ? v + r : v - r; if (v < 0) return null;
+                    }
+                    return v;
+                };
+                const v = sum(); return (v !== null && pos === tokens.length) ? v : null;
+            },
+            evalExpr: function (expr) { return this.evalTokens(String(expr).split(" ")); },
+            // 把括號拿掉、照一般運算順序算（學生「忽略括號」時會得到的答案）；結果不是非負整數就回傳 null
+            evalIgnoringParens: function (expr) { const v = this.evalLoose(String(expr).split(" ").filter(function (t) { return t !== "(" && t !== ")"; })); return (isFinite(v) && Number.isInteger(v) && v >= 0) ? v : null; },
+            // 括號位置：front／mid／back；沒有括號回傳 ""
+            parenPos: function (expr) {
+                const t = String(expr).split(" "), o = t.indexOf("("), c = t.lastIndexOf(")");
+                if (o < 0 || c < 0) return "";
+                if (o === 0) return "front"; if (c === t.length - 1) return "back"; return "mid";
+            },
+            // 括號是不是多餘的：把括號拿掉後答案不變就算「只是強調分組」（有 emphasis 標記的題型才允許）
+            //  拿掉括號後「中間步驟可以是負數或小數」也照算，所以像 6 - ( 7 + 21 ) ÷ 7（拿掉括號中間會出現負數、答案卻同樣是 2）這種巧合也抓得到
+            evalLoose: function (tokens) {
+                let pos = 0;
+                const num = function () { const t = tokens[pos++]; return /^\d+$/.test(String(t)) ? parseInt(t, 10) : NaN; };
+                const prod = function () { let v = num(); while (tokens[pos] === "×" || tokens[pos] === "÷") { const op = tokens[pos++], r = num(); v = op === "×" ? v * r : v / r; } return v; };
+                const sum = function () { let v = prod(); while (tokens[pos] === "+" || tokens[pos] === "-") { const op = tokens[pos++], r = prod(); v = op === "+" ? v + r : v - r; } return v; };
+                const v = sum(); return pos === tokens.length ? v : NaN;
+            },
+            parenChangesResult: function (expr) {
+                const a = this.evalExpr(expr), b = this.evalLoose(String(expr).split(" ").filter(function (t) { return t !== "(" && t !== ")"; }));
+                return a === null || !isFinite(b) || Math.abs(a - b) > 1e-9;
+            }
+        };
+        const OrderTemplates = {
+            // 每個難度可抽到的題型；括號題型在前段／中段／後段都有
+            pool: {
+                1: ["LR_AS", "LR_AS", "LR_MD"],
+                2: ["MD_FIRST"],
+                3: ["PAREN_AS_SUB", "PAREN_ADD_MUL", "PAREN_DIV_ADD", "MUL_PAREN_SUB", "DIV_PAREN_ADD", "DIV_PAREN_SUB", "SUB_PAREN_MUL", "MD_FIRST"],
+                4: ["PAREN_DIV_MUL", "PAREN_ADD_MUL_SUB", "MUL_PAREN_ADD_SUB", "ADD_PAREN_SUB_MUL", "SUB_PAREN_ADD_DIV", "ADD_MUL_PAREN", "MUL_SUB_PAREN_ADD", "PAREN_AS_SUB", "DIV_PAREN_SUB", "MD_FIRST"]
+            },
+            // 括號拿掉也不會改變答案的題型（只是把一組算式圈起來強調，例如 30－(6×3)、(18÷3)＋5）
+            emphasis: { PAREN_DIV_ADD: 1, SUB_PAREN_MUL: 1 },
+            position: { PAREN_AS_SUB: "front", PAREN_DIV_MUL: "front", PAREN_ADD_MUL: "front", PAREN_DIV_ADD: "front", PAREN_ADD_MUL_SUB: "front",
+                MUL_PAREN_ADD_SUB: "mid", ADD_PAREN_SUB_MUL: "mid", SUB_PAREN_ADD_DIV: "mid",
+                MUL_PAREN_SUB: "back", DIV_PAREN_ADD: "back", DIV_PAREN_SUB: "back", SUB_PAREN_MUL: "back", ADD_MUL_PAREN: "back", MUL_SUB_PAREN_ADD: "back" },
+            build: function (t, ri, q) {
+                let a, b, c, d, expr, ans;
+                switch (t) {
+                    case "PAREN_ADD_MUL": a = ri(3, 15); b = ri(2, 15); c = ri(2, 9); expr = `( ${a} + ${b} ) × ${c}`; ans = (a + b) * c; q.params = { a: a, b: b, c: c }; break;
+                    case "PAREN_DIV_ADD": { b = ri(2, 9); const qq = ri(2, 9); a = b * qq; c = ri(2, 30); expr = `( ${a} ÷ ${b} ) + ${c}`; ans = qq + c; q.params = { a: a, b: b, c: c }; break; }
+                    case "MUL_PAREN_SUB": a = ri(2, 9); c = ri(1, 12); b = c + ri(2, 9); expr = `${a} × ( ${b} - ${c} )`; ans = a * (b - c); q.params = { a: a, b: b, c: c }; break;
+                    case "DIV_PAREN_ADD": { const s = ri(3, 9); b = ri(1, s - 1); c = s - b; a = s * ri(2, 9); expr = `${a} ÷ ( ${b} + ${c} )`; ans = a / s; q.params = { a: a, b: b, c: c }; break; }
+                    case "DIV_PAREN_SUB": { const df = ri(2, 9); c = ri(1, 12); b = c + df; a = df * ri(2, 9); expr = `${a} ÷ ( ${b} - ${c} )`; ans = a / df; q.params = { a: a, b: b, c: c }; break; }
+                    case "SUB_PAREN_MUL": b = ri(2, 9); c = ri(2, 9); a = b * c + ri(1, 20); expr = `${a} - ( ${b} × ${c} )`; ans = a - b * c; q.params = { a: a, b: b, c: c }; break;
+                    case "PAREN_ADD_MUL_SUB": a = ri(3, 15); b = ri(2, 15); c = ri(2, 9); d = ri(1, (a + b) * c - 1); expr = `( ${a} + ${b} ) × ${c} - ${d}`; ans = (a + b) * c - d; q.params = { a: a, b: b, c: c, d: d }; break;
+                    case "MUL_PAREN_ADD_SUB": a = ri(2, 9); b = ri(2, 12); c = ri(2, 12); d = ri(1, a * (b + c) - 1); expr = `${a} × ( ${b} + ${c} ) - ${d}`; ans = a * (b + c) - d; q.params = { a: a, b: b, c: c, d: d }; break;
+                    case "ADD_PAREN_SUB_MUL": a = ri(5, 40); c = ri(1, 12); b = c + ri(2, 9); d = ri(2, 9); expr = `${a} + ( ${b} - ${c} ) × ${d}`; ans = a + (b - c) * d; q.params = { a: a, b: b, c: c, d: d }; break;
+                    case "SUB_PAREN_ADD_DIV": { d = ri(2, 9); const s = d * ri(2, 9); b = ri(1, s - 1); c = s - b; a = s / d + ri(1, 30); expr = `${a} - ( ${b} + ${c} ) ÷ ${d}`; ans = a - s / d; q.params = { a: a, b: b, c: c, d: d }; break; }
+                    case "ADD_MUL_PAREN": a = ri(5, 40); b = ri(2, 9); d = ri(1, 12); c = d + ri(2, 9); expr = `${a} + ${b} × ( ${c} - ${d} )`; ans = a + b * (c - d); q.params = { a: a, b: b, c: c, d: d }; break;
+                    case "MUL_SUB_PAREN_ADD": a = ri(3, 9); b = ri(3, 9); c = ri(1, 15); d = ri(1, 15); if (c + d > a * b) { c = ri(1, 4); d = ri(1, 4); } expr = `${a} × ${b} - ( ${c} + ${d} )`; ans = a * b - (c + d); q.params = { a: a, b: b, c: c, d: d }; break;
+                    default: throw new Error("未知的四則運算題型 " + t);
+                }
+                q.expression = expr; q.correctAnswer = ans;
+                const ig = ExprGuard.evalIgnoringParens(expr); if (ig !== null && ig !== ans) q.misconceptions["ERR_ORDER_PAREN_IGNORED"] = ig;
+                return q;
+            }
+        };
+
         const MathEngineV2 = {
             ri: function (min, max) { return Math.floor(Math.random() * (max - min + 1)) + min; },
             pick: function (arr) { return arr[Math.floor(Math.random() * arr.length)]; },
@@ -172,6 +278,18 @@
                 if (island === "加法島" && q.correctAnswer > 99) return false;
                 if (island === "減法島" && q.params.a < q.params.b) return false;
                 if (island === "除法島" && q.params.a % q.params.b !== 0) return false;
+                if (island === "四則運算島") {               // 另一套算法驗算：答案一致、沒有除以 0／不整除／負數／小數，括號用法合理
+                    const v = ExprGuard.evalExpr(q.expression);
+                    if (v === null || v !== q.correctAnswer) return false;
+                    if (q.expression.indexOf("(") >= 0) {
+                        const o = q.expression.split(" ").indexOf("("), c = q.expression.split(" ").lastIndexOf(")");
+                        if (o < 0 || c < o + 3) return false;                                       // 括號裡至少要有一個運算（不能圈住單一個數）
+                        if (o === 0 && c === q.expression.split(" ").length - 1) return false;       // 不能把整個算式圈起來
+                        if (!OrderTemplates.emphasis[q.template_id] && !ExprGuard.parenChangesResult(q.expression)) return false;   // 括號不改變答案的題型必須是明列的「強調分組」題型
+                    }
+                    // 第三級提示（鷹架）會把括號先算的結果寫出來；若那個中間值剛好等於最後答案（例如 9 ÷ ( 1 + 2 ) 的括號結果 3 就是答案），提示就等於洩漏答案，這種題目不出
+                    try { if (new RegExp("(＝|=) ?" + q.correctAnswer + "(?!\\d)").test(Scaffold.build(q, "ERR_UNKNOWN"))) return false; } catch (e) { return false; }
+                }
                 return true;
             },
             finish: function (q, island, lv) {
@@ -228,13 +346,14 @@
                     q.template_id = "DIV_BASIC"; q.params = { a: a, b: b }; q.expression = `${a} ÷ ${b}`; q.correctAnswer = ans;
                     q.misconceptions["ERR_DIV_MUL_CONFUSED"] = a * b;
                 } else {
-                    const pool = { 1: ["LR_AS", "LR_AS", "LR_MD"], 2: ["MD_FIRST"], 3: ["PAREN_AS_SUB", "MD_FIRST"], 4: ["PAREN_DIV_MUL", "PAREN_AS_SUB", "MD_FIRST"] }[lv];
+                    const pool = OrderTemplates.pool[lv];
                     const t = this.pick(pool); q.template_id = t;
                     if (t === "LR_AS") { a = ri(10, 30); b = ri(1, a); const c = ri(1, 20); q.params = { a: a, b: b, c: c }; q.expression = `${a} - ${b} + ${c}`; q.correctAnswer = a - b + c; q.misconceptions["ERR_ORDER_LEFT_TO_RIGHT"] = a - (b + c); }
                     else if (t === "LR_MD") { const b2 = ri(2, 9), c2 = ri(2, 9), a2 = ri(2, 12) * b2; q.params = { a: a2, b: b2, c: c2 }; q.expression = `${a2} ÷ ${b2} × ${c2}`; q.correctAnswer = (a2 / b2) * c2; q.misconceptions["ERR_ORDER_LEFT_TO_RIGHT"] = a2 / (b2 * c2); }
                     else if (t === "MD_FIRST") { const b3 = ri(2, 9), c3 = ri(2, 9), a3 = ri(10, 50); let d3 = ri(1, a3 + b3 * c3); if (d3 === a3) d3 = d3 + 1; q.params = { a: a3, b: b3, c: c3, d: d3 }; q.expression = `${a3} + ${b3} × ${c3} - ${d3}`; q.correctAnswer = a3 + b3 * c3 - d3; q.misconceptions["ERR_ORDER_ADD_FIRST"] = (a3 + b3) * c3 - d3; }
                     else if (t === "PAREN_AS_SUB") { const c4 = ri(2, 9), b4 = ri(10, 50), a4 = b4 + ri(2, 12); q.params = { a: a4, b: b4, c: c4 }; q.expression = `( ${a4} - ${b4} ) × ${c4}`; q.correctAnswer = (a4 - b4) * c4; q.misconceptions["ERR_ORDER_PAREN_IGNORED"] = a4 - b4 * c4; }
-                    else { const c5 = ri(2, 9), q5 = ri(2, 9), b5 = ri(5, 40); let d5 = ri(2, 9); while (d5 === c5) d5 = ri(2, 9); const a5 = b5 + c5 * q5; q.params = { a: a5, b: b5, c: c5, d: d5 }; q.expression = `( ${a5} - ${b5} ) ÷ ${c5} × ${d5}`; q.correctAnswer = q5 * d5; q.misconceptions["ERR_ORDER_PAREN_IGNORED"] = a5 - (b5 / c5) * d5; q.misconceptions["ERR_ORDER_LEFT_TO_RIGHT"] = (a5 - b5) / (c5 * d5); }
+                    else if (t === "PAREN_DIV_MUL") { const c5 = ri(2, 9), q5 = ri(2, 9), b5 = ri(5, 40); let d5 = ri(2, 9); while (d5 === c5) d5 = ri(2, 9); const a5 = b5 + c5 * q5; q.params = { a: a5, b: b5, c: c5, d: d5 }; q.expression = `( ${a5} - ${b5} ) ÷ ${c5} × ${d5}`; q.correctAnswer = q5 * d5; q.misconceptions["ERR_ORDER_PAREN_IGNORED"] = a5 - (b5 / c5) * d5; q.misconceptions["ERR_ORDER_LEFT_TO_RIGHT"] = (a5 - b5) / (c5 * d5); }
+                    else { OrderTemplates.build(t, ri, q); }
                 }
                 return q;
             },

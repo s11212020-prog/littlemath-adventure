@@ -119,7 +119,10 @@
                         const t = q.template_id; let idx = [];
                         if (t.endsWith("_BASIC")) idx = [1];
                         else if (t === "MD_FIRST") idx = [2,3,4];
-                        else if (t === "PAREN_AS_SUB" || t === "PAREN_DIV_MUL") idx = [0,1,2,3,4];
+                        else if (q.expression.indexOf("(") >= 0) {      /* 括號題（階段 10 修正版）：標示括號本身與括號裡的算式，不論括號在算式前段、中段或後段 */
+                            const parts = q.expression.split(" "), o = parts.indexOf("("), c = parts.lastIndexOf(")");
+                            if (o >= 0 && c > o) for (let i = o; i <= c; i++) idx.push(i);
+                        }
                         else if (t === "LR_MD" || t === "LR_AS") idx = [0,1,2];
                         idx.forEach(i => { const el = document.getElementById(`expr-part-${i}`); if (el) el.classList.add('highlight-hint'); });
                     }
